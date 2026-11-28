@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sky Courier — Best Flight Game</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0b1e33; display: flex; align-items: center; justify-content: center; min-height: 100vh; font-family: "Trebuchet MS", Verdana, sans-serif; }
+  #wrap { position: relative; width: min(96vw, 900px); }
+  canvas { display: block; width: 100%; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.55); background: #7ec8f7; cursor: crosshair; }
+  #hint { color: #9fc3e0; text-align: center; font-size: 13px; margin-top: 10px; }
+  #hint b { color: #fff; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="900" height="600"></canvas>
+  <div id="hint"><b>Arrows / WASD / mouse drag</b> to fly &nbsp;•&nbsp; <b>P</b> pause &nbsp;•&nbsp; <b>M</b> sound &nbsp;•&nbsp; <b>R</b> restart &nbsp;•&nbsp; Deliver packages, dodge storms, watch your fuel!</div>
+</div>
+<script>
+"use strict";
+/* Sky Courier — a 60-second-a-round arcade flight game.
+   Fly the courier plane, dodge storm clouds / birds / balloons,
+   collect packages (+100), stars (+25) and fuel cans, don't run dry.
+   No assets, no build step: pure canvas + WebAudio. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+
+// ---------- audio (tiny WebAudio synth, no files) ----------
+let audioCtx = null, muted = false;
+function beep(freq, dur, type, vol) {
+  if (muted) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio is optional */ }
+}
+const sfx = {
+  pickup: () => { beep(880, 0.12, 'sine', 0.14); setTimeout(() => beep(1320, 0.14, 'sine', 0.12), 70); },
+  star:   () => beep(1567, 0.10, 'triangle', 0.12),
+  fuel:   () => { beep(523, 0.10, 'square', 0.08); setTimeout(() => beep(784, 0.12, 'square', 0.08), 80); },
+  crash:  () => { beep(160, 0.35, 'sawtooth', 0.18); setTimeout(() => beep(90, 0.4, 'sawtooth', 0.15), 90); },
+  click:  () => beep(660, 0.06, 'sine', 0.08)
+};
+
+// ---------- state ----------
+const STATE = { MENU: 0, PLAY: 1, PAUSE: 2, OVER: 3 };
+let state = STATE.MENU;
+let score = 0, dist = 0, lives = 3, fuel = 100, best = 0;
+let speed = 3.2, elapsed = 0, spawnT = 0, frame = 0, shake = 0;
+try { best = parseInt(localStorage.getItem('skycourier_best') || '0', 10) || 0; } catch (e) {}
+
+const plane = { x: 170, y: H / 2, vy: 0, vx: 0, tilt: 0, prop: 0 };
+const keys = {};
+let mouse = { x: 170, y: H / 2, down: false };
+let obstacles = [], pickups = [], clouds = [], particles = [], birds = [];
+
+// ---------- background layers ----------
+function initClouds() {
+  clouds = [];
+  for (let i = 0; i < 14; i++) clouds.push({ x: Math.random() * W, y: Math.random() * H * 0.7, s: 0.5 + Math.random() * 1.1, v: 0.3 + Math.random() * 0.6 });
+}
+initClouds();
+const mountains = [
+  { off: 0, h: 120, color: '#5b8fbf' },
+  { off: 300, h: 80, color: '#7fb069' }
+];
+
+function reset() {
+  score = 0; dist = 0; lives = 3; fuel = 100; speed = 3.2; elapsed = 0;
+  obstacles = []; pickups = []; particles = []; birds = [];
+  plane.x = 170; plane.y = H / 2; plane.vy = 0; plane.vx = 0; plane.tilt = 0;
+  state = STATE.PLAY;
+}
+
+// ---------- spawning ----------
+function spawnRow() {
+  const r = Math.random();
+  const y = 60 + Math.random() * (H - 160);
+  if (r < 0.34) {           // storm cloud — the killer
+    obstacles.push({ kind: 'storm', x: W + 60, y, w: 110, h: 62, vx: speed * 0.9, bob: Math.random() * 6 });
+  } else if (r < 0.52) {   // bird — small, bobs up and down
+    birds.push({ x: W + 40, y, w: 34, h: 18, vx: speed * 1.25, ph: Math.random() * 6.28, flap: 0 });
+  } else if (r < 0.64) {   // hot-air balloon — slow, tall
+    obstacles.push({ kind: 'balloon', x: W + 60, y, w: 64, h: 92, vx: speed * 0.55, bob: Math.random() * 6 });
+  } else if (r < 0.80) {   // package to deliver
+    pickups.push({ kind: 'pack', x: W + 40, y, w: 34, h: 34, vx: speed, spin: 0 });
+  } else if (r < 0.90) {   // star bonus
+    pickups.push({ kind: 'star', x: W + 40, y, w: 28, h: 28, vx: speed, spin: 0 });
+  } else {                 // fuel can — lifeline
+    pickups.push({ kind: 'fuel', x: W + 40, y, w: 30, h: 34, vx: speed, spin: 0 });
+  }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < (n || 14); i++) {
+    particles.push({ x, y, vx: (Math.random() - 0.5) * 6, vy: (Math.random() - 0.5) * 6, life: 30 + Math.random() * 20, color });
+  }
+}
+
+// ---------- collision ----------
+function hit(a, b) {
+  return a.x < b.x + b.w && a.x + 44 > b.x && a.y < b.y + b.h && a.y + 26 > b.y;
+}
+function planeBox() { return { x: plane.x - 22, y: plane.y - 13, w: 44, h: 26 }; }
+
+function crash() {
+  lives--; shake = 14; sfx.crash();
+  burst(plane.x, plane.y, '#ff6b35', 26);
+  burst(plane.x, plane.y, '#ffd166', 14);
+  fuel = Math.max(fuel, 35); // mercy fuel after a crash
+  if (lives <= 0) {
+    state = STATE.OVER;
+    if (score > best) { best = score; try { localStorage.setItem('skycourier_best', String(best)); } catch (e) {} }
+  } else {
+    plane.y = H / 2; plane.vy = 0;
+    obstacles = obstacles.filter(o => o.x < plane.x - 120);
+    birds = birds.filter(b => b.x < plane.x - 120);
+  }
+}
+
+// ---------- update ----------
+function update(dt) {
+  frame++;
+  elapsed += dt;
+  speed = Math.min(3.2 + elapsed * 0.045, 7.5); // gets faster every second
+  dist += speed * dt * 10;
+  score += speed * dt * 2;                       // distance trickle
+  fuel -= dt * 2.2;                              // fuel always drains
+  if (fuel <= 0) { fuel = 0; crash(); if (state !== STATE.PLAY) return; }
+
+  // steering: keys + mouse drag
+  const kUp = keys.ArrowUp || keys.KeyW, kDown = keys.ArrowDown || keys.KeyS;
+  const kL = keys.ArrowLeft || keys.KeyA, kR = keys.ArrowRight || keys.KeyD;
+  if (kUp) plane.vy -= 0.55; if (kDown) plane.vy += 0.55;
+  if (kL) plane.vx -= 0.4; if (kR) plane.vx += 0.4;
+  if (mouse.down) {
+    plane.vy += (mouse.y - plane.y) * 0.02;
+    plane.vx += (mouse.x - plane.x) * 0.008;
+  }
+  plane.vy *= 0.92; plane.vx *= 0.92;
+  plane.y += plane.vy; plane.x += plane.vx;
+  plane.x = Math.max(50, Math.min(W - 260, plane.x));
+  if (plane.y < 30) { plane.y = 30; plane.vy = 0; }
+  if (plane.y > H - 60) { plane.y = H - 60; plane.vy = 0; }
+  plane.tilt = Math.max(-0.45, Math.min(0.45, plane.vy * 0.06));
+  plane.prop += 0.6;
+
+  // spawn
+  spawnT -= dt;
+  if (spawnT <= 0) { spawnRow(); spawnT = Math.max(0.55, 1.15 - elapsed * 0.006); }
+
+  // move world
+  for (const c of clouds) { c.x -= c.v * speed * 0.5; if (c.x < -90) { c.x = W + 80; c.y = Math.random() * H * 0.7; } }
+  for (const o of obstacles) { o.x -= o.vx; o.y += Math.sin(frame * 0.05 + o.bob) * 0.4; }
+  for (const b of birds) { b.x -= b.vx; b.y += Math.sin(frame * 0.12 + b.ph) * 1.1; b.flap += 0.35; }
+  for (const p of pickups) { p.x -= p.vx; p.spin += 0.08; }
+  obstacles = obstacles.filter(o => o.x > -140);
+  birds = birds.filter(b => b.x > -60);
+  pickups = pickups.filter(p => p.x > -60);
+  for (const pt of particles) { pt.x += pt.vx; pt.y += pt.vy; pt.life--; }
+  particles = particles.filter(p => p.life > 0);
+  if (shake > 0) shake *= 0.88;
+
+  // collisions
+  const pb = planeBox();
+  for (const o of obstacles) {
+    if (hit({ x: pb.x, y: pb.y, w: pb.w, h: pb.h }, { x: o.x - o.w / 2, y: o.y - o.h / 2, w: o.w, h: o.h })) { crash(); return; }
+  }
+  for (const b of birds) {
+    if (hit(pb, { x: b.x - b.w / 2, y: b.y - b.h / 2, w: b.w, h: b.h })) { crash(); return; }
+  }
+  for (let i = pickups.length - 1; i >= 0; i--) {
+    const p = pickups[i];
+    if (hit(pb, { x: p.x - p.w / 2, y: p.y - p.h / 2, w: p.w, h: p.h })) {
+      if (p.kind === 'pack') { score += 100; sfx.pickup(); burst(p.x, p.y, '#ffd166', 12); }
+      if (p.kind === 'star') { score += 25; sfx.star(); burst(p.x, p.y, '#fff3a0', 10); }
+      if (p.kind === 'fuel') { fuel = Math.min(100, fuel + 35); sfx.fuel(); burst(p.x, p.y, '#4ade80', 10); }
+      pickups.splice(i, 1);
+    }
+  }
+}
+
+// ---------- drawing ----------
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#4aa8e8'); g.addColorStop(0.55, '#8fd0f5'); g.addColorStop(1, '#ffe8b3');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // sun
+  ctx.fillStyle = '#fff3b0';
+  ctx.beginPath(); ctx.arc(W - 130, 84, 42, 0, 6.283); ctx.fill();
+  ctx.fillStyle = 'rgba(255,243,176,.35)';
+  ctx.beginPath(); ctx.arc(W - 130, 84, 62, 0, 6.283); ctx.fill();
+  // mountains (two parallax layers)
+  for (const m of mountains) {
+    ctx.fillStyle = m.color;
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (let x = 0; x <= W; x += 90) {
+      const h = m.h * (0.6 + 0.4 * Math.sin((x + m.off + frame * 0.4) * 0.012));
+      ctx.lineTo(x, H - 40 - h);
+    }
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = '#3f7d4e'; ctx.fillRect(0, H - 34, W, 34); // ground strip
+  for (const c of clouds) {
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 46 * c.s, 16 * c.s, 0, 0, 6.283);
+    ctx.ellipse(c.x + 30 * c.s, c.y + 5, 30 * c.s, 12 * c.s, 0, 0, 6.283);
+    ctx.ellipse(c.x - 32 * c.s, c.y + 6, 26 * c.s, 11 * c.s, 0, 0, 6.283);
+    ctx.fill();
+  }
+}
+
+function drawPlane() {
+  ctx.save();
+  ctx.translate(plane.x, plane.y);
+  ctx.rotate(plane.tilt);
+  // exhaust trail
+  ctx.fillStyle = 'rgba(255,255,255,.5)';
+  ctx.beginPath(); ctx.ellipse(-34 - Math.random() * 8, 2, 12, 3, 0, 0, 6.283); ctx.fill();
+  // tail
+  ctx.fillStyle = '#e63946';
+  ctx.beginPath(); ctx.moveTo(-22, -2); ctx.lineTo(-34, -16); ctx.lineTo(-28, 0); ctx.closePath(); ctx.fill();
+  // fuselage
+  ctx.fillStyle = '#ffbe0b';
+  ctx.beginPath(); ctx.ellipse(0, 0, 26, 11, 0, 0, 6.283); ctx.fill();
+  // wing
+  ctx.fillStyle = '#fb8500';
+  ctx.beginPath(); ctx.moveTo(-4, 2); ctx.lineTo(6, 16); ctx.lineTo(14, 14); ctx.lineTo(8, 0); ctx.closePath(); ctx.fill();
+  // cockpit
+  ctx.fillStyle = '#caf0f8';
+  ctx.beginPath(); ctx.arc(12, -5, 6, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#023047';
+  ctx.beginPath(); ctx.arc(13, -5, 2, 0, 6.283); ctx.fill();
+  // propeller
+  ctx.save(); ctx.translate(27, 0); ctx.rotate(plane.prop);
+  ctx.fillStyle = 'rgba(2,48,71,.75)';
+  ctx.fillRect(-2, -14, 4, 28);
+  ctx.restore();
+  ctx.fillStyle = '#023047'; ctx.beginPath(); ctx.arc(27, 0, 3, 0, 6.283); ctx.fill();
+  ctx.restore();
+}
+
+function drawStorm(o) {
+  ctx.save(); ctx.translate(o.x, o.y);
+  ctx.fillStyle = '#3d4451';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 52, 26, 0, 0, 6.283);
+  ctx.ellipse(-30, 8, 30, 18, 0, 0, 6.283);
+  ctx.ellipse(32, 8, 32, 19, 0, 0, 6.283);
+  ctx.fill();
+  ctx.fillStyle = '#ffd166';
+  const f = Math.sin(frame * 0.3) > 0.6; // flickering lightning
+  if (f) { ctx.beginPath(); ctx.moveTo(-6, 18); ctx.lineTo(2, 40); ctx.lineTo(-4, 40); ctx.lineTo(6, 58); ctx.lineTo(-2, 40); ctx.lineTo(4, 40); ctx.lineTo(-10, 16); ctx.closePath(); ctx.fill(); }
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 13px Trebuchet MS'; ctx.textAlign = 'center';
+  ctx.fillText('⚡', 0, -2);
+  ctx.restore();
+}
+
+function drawBalloon(o) {
+  ctx.save(); ctx.translate(o.x, o.y);
+  ctx.fillStyle = '#ef476f';
+  ctx.beginPath(); ctx.ellipse(0, -14, 30, 36, 0, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#ffd166';
+  ctx.beginPath(); ctx.ellipse(0, -14, 12, 36, 0, 0, 6.283); ctx.fill();
+  ctx.strokeStyle = '#5a3a1a'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(-16, 14); ctx.lineTo(-8, 30); ctx.moveTo(16, 14); ctx.lineTo(8, 30); ctx.stroke();
+  ctx.fillStyle = '#8d5a2b'; ctx.fillRect(-10, 30, 20, 12);
+  ctx.restore();
+}
+
+function drawBird(b) {
+  ctx.save(); ctx.translate(b.x, b.y);
+  const w = Math.sin(b.flap) * 10;
+  ctx.strokeStyle = '#1d3557'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-14, w * 0.4); ctx.quadraticCurveTo(0, -6 - w, 14, w * 0.4); ctx.stroke();
+  ctx.fillStyle = '#1d3557'; ctx.beginPath(); ctx.arc(14, 0, 3, 0, 6.283); ctx.fill();
+  ctx.restore();
+}
+
+function drawPickup(p) {
+  ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.sin(p.spin) * 0.15);
+  if (p.kind === 'pack') {
+    ctx.fillStyle = '#b08968'; ctx.fillRect(-15, -13, 30, 26);
+    ctx.strokeStyle = '#7f5539'; ctx.lineWidth = 2; ctx.strokeRect(-15, -13, 30, 26);
+    ctx.beginPath(); ctx.moveTo(-15, 0); ctx.lineTo(15, 0); ctx.moveTo(0, -13); ctx.lineTo(0, 13); ctx.stroke();
+    ctx.fillStyle = '#e63946'; ctx.beginPath(); ctx.arc(0, -18, 5, 0, 6.283); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.7)';
+    ctx.beginPath(); ctx.moveTo(-14, -24); ctx.lineTo(0, -34); ctx.lineTo(14, -24); ctx.closePath(); ctx.fill();
+  } else if (p.kind === 'star') {
+    ctx.fillStyle = '#ffd60a';
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? 15 : 6, a = -Math.PI / 2 + i * Math.PI / 5;
+      ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath(); ctx.fill();
+  } else {
+    ctx.fillStyle = '#4ade80'; ctx.fillRect(-11, -14, 22, 28);
+    ctx.fillStyle = '#166534'; ctx.font = 'bold 15px Trebuchet MS'; ctx.textAlign = 'center'; ctx.fillText('F', 0, 5);
+  }
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(2,48,71,.72)';
+  ctx.fillRect(0, 0, W, 46);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px Trebuchet MS'; ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + Math.floor(score), 16, 31);
+  ctx.fillText(Math.floor(dist) + ' m', 250, 31);
+  // fuel bar
+  ctx.fillStyle = '#0b1e33'; ctx.fillRect(420, 14, 180, 18);
+  ctx.fillStyle = fuel > 30 ? '#4ade80' : '#ef476f';
+  ctx.fillRect(420, 14, 180 * fuel / 100, 18);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Trebuchet MS'; ctx.fillText('FUEL', 612, 29);
+  // lives
+  ctx.font = '20px Trebuchet MS'; ctx.textAlign = 'right';
+  ctx.fillText('✈'.repeat(lives) + '  BEST ' + best, W - 16, 31);
+  ctx.textAlign = 'left';
+}
+
+function drawCenter(title, sub, btn) {
+  ctx.fillStyle = 'rgba(2,48,71,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+  ctx.font = 'bold 54px Trebuchet MS';
+  ctx.fillText(title, W / 2, H / 2 - 70);
+  ctx.font = '20px Trebuchet MS';
+  const lines = sub.split('\n');
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, H / 2 - 20 + i * 28));
+  if (btn) {
+    ctx.fillStyle = '#ffbe0b';
+    ctx.fillRect(W / 2 - 130, H / 2 + 84, 260, 56);
+    ctx.fillStyle = '#023047'; ctx.font = 'bold 24px Trebuchet MS';
+    ctx.fillText(btn, W / 2, H / 2 + 120);
+  }
+  ctx.textAlign = 'left';
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0.5) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  drawSky();
+  for (const o of obstacles) (o.kind === 'storm' ? drawStorm : drawBalloon)(o);
+  for (const b of birds) drawBird(b);
+  for (const p of pickups) drawPickup(p);
+  for (const pt of particles) {
+    ctx.globalAlpha = Math.max(0, pt.life / 50);
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, 4, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (state !== STATE.OVER) drawPlane();
+  ctx.restore();
+  drawHUD();
+  if (state === STATE.MENU) drawCenter('SKY COURIER', 'Fly the mail plane across the valley.\nDodge storm clouds, birds and balloons.\nGrab packages (+100), stars (+25) and fuel cans.\nFuel drains — don\'t run dry!', 'CLICK TO FLY');
+  if (state === STATE.PAUSE) drawCenter('PAUSED', 'Press P or click to keep flying.', 'RESUME');
+  if (state === STATE.OVER) drawCenter('OUT OF THE SKY', 'Score: ' + Math.floor(score) + '   •   Distance: ' + Math.floor(dist) + ' m\nBest: ' + best + (score >= best && score > 0 ? '  — NEW BEST!' : ''), 'FLY AGAIN (R)');
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (state === STATE.PLAY) update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------- input ----------
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  if (e.code === 'KeyP' && (state === STATE.PLAY || state === STATE.PAUSE)) { state = state === STATE.PLAY ? STATE.PAUSE : STATE.PLAY; sfx.click(); }
+  if (e.code === 'KeyM') { muted = !muted; }
+  if (e.code === 'KeyR' && (state === STATE.OVER || state === STATE.PAUSE)) reset();
+  if (e.code === 'Enter' && state === STATE.MENU) reset();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  const cx = (e.touches ? e.touches[0].clientX : e.clientX), cy = (e.touches ? e.touches[0].clientY : e.clientY);
+  return { x: (cx - r.left) * W / r.width, y: (cy - r.top) * H / r.height };
+}
+cv.addEventListener('mousedown', e => { const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; mouse.down = true; click(p); });
+cv.addEventListener('mousemove', e => { const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; });
+window.addEventListener('mouseup', () => { mouse.down = false; });
+cv.addEventListener('touchstart', e => { const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; mouse.down = true; click(p); e.preventDefault(); }, { passive: false });
+cv.addEventListener('touchmove', e => { const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; e.preventDefault(); }, { passive: false });
+cv.addEventListener('touchend', () => { mouse.down = false; });
+function click(p) {
+  if (state === STATE.MENU) { sfx.click(); reset(); }
+  else if (state === STATE.PAUSE) { state = STATE.PLAY; sfx.click(); }
+  else if (state === STATE.OVER && p.y > H / 2 + 84 && p.y < H / 2 + 140) { sfx.click(); reset(); }
+}
+</script>
+</body>
+</html>
