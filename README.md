@@ -18,11 +18,11 @@ Keys: **P** pause, **M** mute, **R** restart after game over, **Enter** start. B
 
 ## Run it
 
-No build step, no network request, no assets — pure HTML5 canvas + WebAudio. Serve the repo root with any static server and open it:
+No build step, no network request, no assets — pure HTML5 canvas + WebAudio. Serve the `game/` folder with any static server and open it:
 
 ```sh
-python3 -m http.server 8123
+python3 -m http.server 8123 --directory game
 # open http://127.0.0.1:8123/
 ```
 
-Or just double-click `index.html` — it runs from `file://` too.
+Or just double-click `game/index.html` — it runs from `file://` too.

@@ -338,9 +338,9 @@ function drawCenter(title, sub, btn) {
   lines.forEach((l, i) => ctx.fillText(l, W / 2, H / 2 - 20 + i * 28));
   if (btn) {
     ctx.fillStyle = '#ffbe0b';
-    ctx.fillRect(W / 2 - 130, H / 2 + 60, 260, 56);
+    ctx.fillRect(W / 2 - 130, H / 2 + 84, 260, 56);
     ctx.fillStyle = '#023047'; ctx.font = 'bold 24px Trebuchet MS';
-    ctx.fillText(btn, W / 2, H / 2 + 96);
+    ctx.fillText(btn, W / 2, H / 2 + 120);
   }
   ctx.textAlign = 'left';
 }
@@ -400,7 +400,7 @@ cv.addEventListener('touchend', () => { mouse.down = false; });
 function click(p) {
   if (state === STATE.MENU) { sfx.click(); reset(); }
   else if (state === STATE.PAUSE) { state = STATE.PLAY; sfx.click(); }
-  else if (state === STATE.OVER && p.y > H / 2 + 60 && p.y < H / 2 + 116) { sfx.click(); reset(); }
+  else if (state === STATE.OVER && p.y > H / 2 + 84 && p.y < H / 2 + 140) { sfx.click(); reset(); }
 }
 </script>
 </body>
